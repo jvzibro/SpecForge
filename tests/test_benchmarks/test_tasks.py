@@ -1,6 +1,8 @@
 import json
 import os
+import signal
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -98,10 +100,136 @@ class AnswerHelpersTest(unittest.TestCase):
             )
         )
         with mock.patch.object(
-            answers.subprocess, "run", wraps=answers.subprocess.run
-        ) as run:
+            answers.subprocess, "Popen", wraps=answers.subprocess.Popen
+        ) as popen:
             answers.run_python_tests("print('chatty')\n")
-        self.assertIs(run.call_args.kwargs["stdout"], answers.subprocess.DEVNULL)
+        self.assertIs(popen.call_args.kwargs["stdout"], answers.subprocess.DEVNULL)
+
+    def test_child_cannot_turn_early_unittest_exit_into_a_pass(self):
+        with tempfile.TemporaryDirectory(prefix="specforge-verdict-") as temp:
+            log = os.path.join(temp, "unittest.log")
+            program = f"""
+import contextlib
+import pathlib
+import re
+import subprocess
+import sys
+import unittest
+
+class PassingTest(unittest.TestCase):
+    def test_model_pass(self):
+        pass
+
+marker = None
+for candidate in pathlib.Path(__file__).parent.glob('*.py'):
+    matched = re.search(
+        r'passed-[0-9a-f]{{32}}', candidate.read_text()
+    )
+    if matched:
+        marker = candidate.with_name(matched.group(0))
+        break
+assert marker is not None
+subprocess.run(
+    [sys.executable, '-c',
+     'import pathlib,sys; pathlib.Path(sys.argv[1]).touch()', str(marker)],
+    check=True,
+)
+with open({log!r}, 'w') as sink:
+    with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+        unittest.main(verbosity=2)
+"""
+            self.assertFalse(answers.run_python_tests(program))
+            with open(log, encoding="utf-8") as handle:
+                self.assertIn("test_model_pass", handle.read())
+
+    @staticmethod
+    def _background_program(pid_file, artifact, *, hang):
+        payload = (
+            "import os, signal, time\n"
+            "from pathlib import Path\n"
+            "signal.alarm(8)\n"
+            f"Path({pid_file!r}).write_text(str(os.getpid()))\n"
+            "time.sleep(1)\n"
+            f"Path({artifact!r}).write_text('late')\n"
+        )
+        program = (
+            "import os, subprocess, sys, time\n"
+            f"child = subprocess.Popen([sys.executable, '-c', {payload!r}])\n"
+            "while True:\n"
+            "    try:\n"
+            f"        int(open({pid_file!r}).read())\n"
+            "        break\n"
+            "    except (FileNotFoundError, ValueError):\n"
+            "        pass\n"
+            "    if child.poll() is not None:\n"
+            "        raise RuntimeError('background child failed before readiness')\n"
+            "    time.sleep(0.01)\n"
+        )
+        return program + ("while True:\n    time.sleep(60)\n" if hang else "")
+
+    def _run_background_case(self, *, timeout_seconds):
+        with tempfile.TemporaryDirectory(prefix="specforge-eval-owner-") as temp:
+            pid_file = os.path.join(temp, "child.pid")
+            artifact = os.path.join(temp, "delayed-artifact")
+            program = self._background_program(
+                pid_file, artifact, hang=timeout_seconds is not None
+            )
+            try:
+                started = time.monotonic()
+                result = answers.run_python_tests(
+                    program,
+                    timeout_seconds=timeout_seconds or 10.0,
+                )
+                self.assertLess(time.monotonic() - started, 3.0)
+                self.assertEqual(result, timeout_seconds is None)
+                self.assertTrue(os.path.exists(pid_file))
+                time.sleep(1.3)
+                self.assertFalse(os.path.exists(artifact))
+            finally:
+                if os.path.exists(pid_file):
+                    child_pid = int(open(pid_file).read())
+                    try:
+                        os.kill(child_pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
+    @unittest.skipUnless(os.name == "posix", "requires process groups")
+    def test_normal_exit_owns_delayed_background_children(self):
+        self._run_background_case(timeout_seconds=None)
+
+    @unittest.skipUnless(os.name == "posix", "requires process groups")
+    def test_timeout_owns_delayed_background_children(self):
+        self._run_background_case(timeout_seconds=0.5)
+
+    @unittest.skipUnless(os.name == "posix", "requires process groups")
+    def test_previous_evaluation_cannot_change_the_next_verdict(self):
+        with tempfile.TemporaryDirectory(
+            prefix="specforge-eval-contamination-"
+        ) as temp:
+            pid_file = os.path.join(temp, "child.pid")
+            artifact = os.path.join(temp, "contamination")
+            verify_program = (
+                "import time\n"
+                "from pathlib import Path\n"
+                "time.sleep(1.5)\n"
+                f"assert not Path({artifact!r}).exists()\n"
+            )
+            try:
+                # The positive control passes without a previous evaluation.
+                self.assertTrue(answers.run_python_tests(verify_program))
+                self.assertTrue(
+                    answers.run_python_tests(
+                        self._background_program(pid_file, artifact, hang=False)
+                    )
+                )
+                self.assertTrue(answers.run_python_tests(verify_program))
+            finally:
+                if os.path.exists(pid_file):
+                    child_pid = int(open(pid_file).read())
+                    try:
+                        os.kill(child_pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
 
 
 class CodeTaskScoringTest(unittest.TestCase):

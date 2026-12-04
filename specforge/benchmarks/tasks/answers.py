@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -140,38 +141,73 @@ def extract_python_code(text: str) -> Optional[str]:
     return _dedent_block(text)
 
 
+def _cleanup_evaluation_process(process) -> None:
+    """Reap the interpreter and kill its owned POSIX process group."""
+    if os.name == "posix":
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    else:
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
+    process.wait()
+
+
 def run_python_tests(program: str, timeout_seconds: float = 10.0) -> bool:
     """Run ``program`` in a fresh interpreter and verify it reaches the end marker.
 
-    The program is model-generated code plus test assertions.  Checking an
+    The program is model-generated code plus test assertions. Checking an
     end-of-script marker prevents model code that exits early with status 0
-    (e.g. ``unittest.main()``) from skipping the test harness.  A subprocess
-    isolates the benchmark from infinite loops and crashes, but it is not a
-    security sandbox: only run scored code tasks in an isolated environment.
+    (e.g. ``unittest.main()``) from skipping the test harness. The harness
+    owns the interpreter's POSIX process group until scoring is complete.
+
+    A subprocess isolates the benchmark from infinite loops and crashes, but
+    it is not a security sandbox: only run scored code tasks in an isolated
+    environment.
     """
     with tempfile.TemporaryDirectory(prefix="specforge-bench-") as workdir:
         path = os.path.join(workdir, "program.py")
+        wrapper = os.path.join(workdir, "evaluate.py")
         # a file, not stdout: generated code may print without bound
         marker = os.path.join(workdir, f"passed-{uuid.uuid4().hex}")
         with open(path, "w", encoding="utf-8") as handle:
+            handle.write(f"{program}\n")
+        with open(wrapper, "w", encoding="utf-8") as handle:
             handle.write(
-                f"{program}\n"
-                "import pathlib as _specforge_pathlib\n"
-                f"_specforge_pathlib.Path({marker!r}).touch()\n"
+                "import runpy as _specforge_runpy\n"
+                "import sys as _specforge_sys\n"
+                "from pathlib import Path as _specforge_Path\n"
+                "_original_argv = _specforge_sys.argv[:]\n"
+                "try:\n"
+                f"    _specforge_sys.argv = [{path!r}]\n"
+                "    try:\n"
+                f"        _specforge_runpy.run_path({path!r}, "
+                "run_name='__main__')\n"
+                "    except SystemExit:\n"
+                "        raise SystemExit(1)\n"
+                "finally:\n"
+                "    _specforge_sys.argv = _original_argv\n"
+                f"_specforge_Path({marker!r}).touch()\n"
             )
+        popen_kwargs = {"start_new_session": True} if os.name == "posix" else {}
+        process = subprocess.Popen(
+            [sys.executable, wrapper],
+            cwd=workdir,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            **popen_kwargs,
+        )
         try:
-            completed = subprocess.run(
-                [sys.executable, path],
-                cwd=workdir,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                stdin=subprocess.DEVNULL,
-                timeout=timeout_seconds,
-                check=False,
-            )
+            returncode = process.wait(timeout=timeout_seconds)
         except subprocess.TimeoutExpired:
             return False
-        return completed.returncode == 0 and os.path.exists(marker)
+        finally:
+            _cleanup_evaluation_process(process)
+        return returncode == 0 and os.path.exists(marker)
 
 
 __all__ = [
