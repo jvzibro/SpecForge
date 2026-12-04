@@ -32,7 +32,11 @@ from specforge.benchmarks.runner import (
     run_benchmark,
     sampling_params_for,
 )
-from specforge.benchmarks.server import ManagedServer, build_server_args
+from specforge.benchmarks.server import (
+    ManagedServer,
+    _collect_managed_processes,
+    build_server_args,
+)
 from specforge.benchmarks.tasks import BenchmarkTask, Sample
 
 
@@ -736,9 +740,21 @@ class ManagedServerLifecycleTest(unittest.TestCase):
             child_pid = int(open(child_pid_file).read().strip())
             self.assertTrue(psutil.pid_exists(child_pid))
 
+            create_time = psutil.Process(child_pid).create_time()
+            server_pid, server_pgid = server._process.pid, server._pgid
+            started = time.monotonic()
             server.stop()
+            elapsed = time.monotonic() - started
+
             self.assertIsNone(server._process)
-            self.assertFalse(psutil.pid_exists(child_pid))
+            # A non-parent cannot reap an adopted zombie. Termination, not PID
+            # disappearance, is this managed server's cleanup contract.
+            if psutil.pid_exists(child_pid):
+                child = psutil.Process(child_pid)
+                self.assertEqual(child.create_time(), create_time)
+                self.assertEqual(child.status(), psutil.STATUS_ZOMBIE)
+            self.assertFalse(_collect_managed_processes(server_pid, pgid=server_pgid))
+            self.assertLess(elapsed, 5.0)
 
     def test_sigterm_stops_managed_server_process_group(self):
         port = _free_port()
@@ -927,6 +943,114 @@ class ReportTest(unittest.TestCase):
                 self.assertEqual(
                     "3 sample(s) failed" in stdout.getvalue(), bool(num_failed)
                 )
+
+
+class ManagedProcessWaitTest(unittest.TestCase):
+    def test_running_then_zombie_counts_as_gone(self):
+        from specforge.benchmarks.server import _wait_live_processes
+
+        process = mock.Mock(pid=123)
+        process.status.side_effect = [psutil.STATUS_RUNNING, psutil.STATUS_ZOMBIE]
+        with mock.patch("psutil.wait_procs", return_value=([], [process])):
+            gone, alive = _wait_live_processes([process], timeout=1.0)
+        self.assertEqual(gone, [process])
+        self.assertEqual(alive, [])
+
+    def test_disappearing_process_counts_as_gone(self):
+        from specforge.benchmarks.server import _wait_live_processes
+
+        process = mock.Mock(pid=123)
+        process.status.side_effect = psutil.NoSuchProcess(123)
+        with mock.patch("psutil.wait_procs", return_value=([], [process])):
+            gone, alive = _wait_live_processes([process], timeout=1.0)
+        self.assertEqual(gone, [process])
+        self.assertEqual(alive, [])
+
+    def test_access_denied_stays_alive_only_until_shared_deadline(self):
+        from specforge.benchmarks.server import _wait_live_processes
+
+        process = mock.Mock(pid=123)
+        process.status.side_effect = psutil.AccessDenied("hidden")
+        waits = []
+
+        def fake_wait(processes, timeout):
+            waits.append(timeout)
+            return [], processes
+
+        with (
+            mock.patch("psutil.wait_procs", side_effect=fake_wait),
+            mock.patch("time.monotonic", side_effect=[0.0, 0.1, 0.2]),
+        ):
+            gone, alive = _wait_live_processes([process], timeout=0.2)
+        self.assertEqual(gone, [])
+        self.assertEqual(alive, [process])
+        self.assertTrue(waits)
+        self.assertLessEqual(sum(waits), 0.2)
+        self.assertTrue(all(0.0 <= wait <= 0.1 for wait in waits))
+
+    def test_live_straggler_still_gets_sigkill_after_grace_period(self):
+        from specforge.benchmarks import server as server_module
+
+        process = mock.Mock(pid=123)
+        with (
+            mock.patch.object(
+                server_module,
+                "_collect_managed_processes",
+                side_effect=[[process], [process]],
+            ),
+            mock.patch.object(server_module, "_signal_processes") as send,
+            mock.patch.object(
+                server_module, "_wait_live_processes", return_value=([], [process])
+            ) as wait_live,
+        ):
+            server_module._terminate_tree(123, pgid=456)
+
+        send.assert_has_calls(
+            [
+                mock.call([process], 456, signal.SIGTERM),
+                mock.call([process], 456, signal.SIGKILL),
+            ]
+        )
+        wait_live.assert_has_calls(
+            [mock.call([process], timeout=15), mock.call([process], timeout=5)]
+        )
+
+
+class NonReapingShutdownTest(unittest.TestCase):
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux prctl")
+    def test_stop_is_bounded_when_the_adopter_does_not_reap(self):
+        """The real fixture is run under a non-reaping subreaper ancestor."""
+        target = (
+            "tests.test_benchmarks.test_runner.ManagedServerLifecycleTest."
+            "test_stop_terminates_descendants_even_after_main_process_exits"
+        )
+        wrapper = (
+            "import ctypes, subprocess, sys\n"
+            "libc = ctypes.CDLL(None, use_errno=True)\n"
+            "rc = libc.prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER\n"
+            "assert rc == 0, ctypes.get_errno()\n"
+            "try:\n"
+            "    finished = subprocess.run(\n"
+            "        [sys.executable, '-m', 'unittest', "
+            + repr(target)
+            + "], check=False, timeout=45\n"
+            "    )\n"
+            "except subprocess.TimeoutExpired:\n"
+            "    raise SystemExit(98)\n"
+            "raise SystemExit(finished.returncode)\n"
+        )
+        completed = subprocess.run(
+            [sys.executable, "-c", wrapper],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        self.assertEqual(
+            completed.returncode,
+            0,
+            (completed.stdout + completed.stderr)[-3000:],
+        )
 
 
 if __name__ == "__main__":

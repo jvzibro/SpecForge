@@ -293,16 +293,48 @@ def _signal_processes(processes, pgid: Optional[int], sig: int) -> None:
             pass
 
 
+def _wait_live_processes(processes, timeout: float):
+    """Wait while processes are live, not for a non-child PID to disappear.
+
+    ``psutil.wait_procs`` polls ``pid_exists`` for non-child processes. That
+    remains true for an unreaped zombie, which its actual parent must reap.
+    Treat zombies as gone so an empty process tree cannot incur the full TERM
+    and KILL grace periods. ``timeout`` is one overall budget.
+    """
+    import psutil
+
+    remaining = list(processes)
+    gone = []
+    deadline = time.monotonic() + timeout
+    while remaining:
+        wait_seconds = min(0.1, max(0.0, deadline - time.monotonic()))
+        finished, alive = psutil.wait_procs(remaining, timeout=wait_seconds)
+        gone.extend(finished)
+        remaining = []
+        for process in alive:
+            try:
+                if process.status() == psutil.STATUS_ZOMBIE:
+                    gone.append(process)
+                else:
+                    remaining.append(process)
+            except (psutil.NoSuchProcess, psutil.ZombieProcess):
+                gone.append(process)
+            except psutil.AccessDenied:
+                remaining.append(process)
+        if time.monotonic() >= deadline:
+            break
+    return gone, remaining
+
+
 def _terminate_tree(pid: int, pgid: Optional[int] = None) -> None:
     """SIGTERM a process tree/group and its descendants, then SIGKILL stragglers."""
-    import psutil
 
     processes = _collect_managed_processes(pid, pgid=pgid)
     if not processes:
         return
 
     _signal_processes(processes, pgid, signal.SIGTERM)
-    _, alive = psutil.wait_procs(processes, timeout=15)
+    _, alive = _wait_live_processes(processes, timeout=15)
 
     remaining = {proc.pid: proc for proc in alive}
     for proc in _collect_managed_processes(pid, pgid=pgid):
@@ -311,7 +343,7 @@ def _terminate_tree(pid: int, pgid: Optional[int] = None) -> None:
 
     if alive:
         _signal_processes(alive, pgid, signal.SIGKILL)
-        psutil.wait_procs(alive, timeout=5)
+        _wait_live_processes(alive, timeout=5)
 
 
 __all__ = ["ManagedServer", "build_server_args"]
