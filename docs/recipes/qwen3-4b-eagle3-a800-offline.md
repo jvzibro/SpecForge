@@ -185,9 +185,10 @@ modifications are needed by this recipe.
 
 ![Actual loss and gradient norm by optimizer step, with raw values and 25-step medians](./qwen3-4b-eagle3-a800-training.png)
 
-The figure uses symlog axes and retains all actual updates, including batches
-with no supervised positions. The median lines provide a visual summary rather
-than replacing the raw values.
+The figure uses **linear y-axes**, starting at zero, so the absolute changes are
+visible rather than compressed by a logarithmic scale. It retains all actual
+updates, including zero-loss batches with no supervised positions. The median
+lines provide a visual summary rather than replacing or reweighting raw values.
 
 The compute-time field is the canonical trainer's own timer. It excludes
 initialization and checkpoint materialization and is not an end-to-end serving
