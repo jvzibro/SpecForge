@@ -3,14 +3,16 @@
 from .registry import GroupResult, register_implementation
 
 
-def result_group(request, index, result):
+def result_group(request, index, result, *, predictions=None):
     """Keep per-position values when requested; otherwise return a weighted sum."""
     term = request.terms[index]
     if term.reduction == "scalar":
         if result.values.ndim != 0:
             raise ValueError("Scalar loss must return a scalar tensor")
         return GroupResult(
-            {index: result.values}, statistics={index: result.statistics}
+            {index: result.values},
+            statistics={index: result.statistics},
+            predictions=result.predictions if predictions is None else predictions,
         )
     if result.values.shape != term.weights.shape:
         raise ValueError("Loss values must align with prediction units")
@@ -22,6 +24,7 @@ def result_group(request, index, result):
         ),
         statistics={index: result.statistics},
         values={index: result.values} if request.unreduced else {},
+        predictions=predictions or {},
     )
 
 

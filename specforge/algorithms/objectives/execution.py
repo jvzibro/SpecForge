@@ -92,7 +92,11 @@ def prepare_supervision(predictions, loss, weighting, execution, *, teacher_mass
             )
         else:
             teacher = predictions.teacher.logits()
-            teacher_ids = teacher.argmax(-1)
+            if (
+                predictions.vocab_mask is not None
+                or predictions.draft_to_target is not None
+            ):
+                teacher_ids = teacher.argmax(-1)
             if predictions.vocab_mask is not None:
                 # A callback may request a formula that reads the mass.
                 if (

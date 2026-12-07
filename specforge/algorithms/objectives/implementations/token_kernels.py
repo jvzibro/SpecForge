@@ -134,7 +134,15 @@ def register_token_kernel(kind, compute, *, devices=("cuda",), check_dependency=
         )
         if not isinstance(result, LossOutput):
             result = LossOutput(result)
-        return result_group(request, index, result)
+        predictions = None
+        if result.predictions:
+            output = (
+                request.predictions.plan.terms[index].output
+                if request.predictions is not None
+                else "logits"
+            )
+            predictions = {output: result.predictions["logits"]}
+        return result_group(request, index, result, predictions=predictions)
 
     return execute
 

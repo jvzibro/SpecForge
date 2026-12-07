@@ -23,6 +23,8 @@ class LossOutput:
 
     values: torch.Tensor
     statistics: dict[str, torch.Tensor] = field(default_factory=dict)
+    #: Token predictions already supplied by a CE kernel, outside formula statistics.
+    predictions: dict[str, torch.Tensor] = field(default_factory=dict, repr=False)
 
 
 @dataclass(frozen=True)
@@ -172,7 +174,9 @@ def ce_outputs(
         statistics["teacher_l1"] = result.teacher_l1
     if top_k is not None:
         statistics.update(topk_ids=result.topk_ids, topk_values=result.topk_values)
-    return LossOutput(result.cross_entropy, statistics)
+    return LossOutput(
+        result.cross_entropy, statistics, predictions={"logits": result.argmax_ids}
+    )
 
 
 def ce_output_options(requested):
@@ -270,6 +274,7 @@ def ce_l1_outputs(
     output = combine_ce_l1(
         terms.cross_entropy, terms.teacher_l1, context, ce_weight, l1_weight
     )
+    output.predictions = {"logits": terms.argmax_ids}
     if top_k is not None:
         output.statistics.update(topk_ids=terms.topk_ids, topk_values=terms.topk_values)
     return output
